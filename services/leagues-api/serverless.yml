@@ -76,6 +76,22 @@ functions:
           method: patch
           cors: true
           authorizer: aws_iam
+  updateSeasons:
+    handler: leagues.updateSeasons
+    events:
+      - http:
+          path: leagues/{leagueKey}/seasons
+          method: patch
+          cors: true
+          authorizer: aws_iam
+  assignSeason:
+    handler: leagues.assignSeason
+    events:
+      - http:
+          path: leagues/{leagueKey}/games/{gameId}/season
+          method: patch
+          cors: true
+          authorizer: aws_iam
   listGames:
     handler: leagues.listGames
     events:
