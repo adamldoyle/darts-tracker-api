@@ -1,3 +1,4 @@
+import { v4 as uuid } from 'uuid';
 import handler from '../../libs/handler-lib';
 import { getContextAttribute } from '../../libs/auth-lib';
 import dynamoDb from '../../libs/dynamodb-lib';
@@ -14,6 +15,7 @@ const checkAuth = async (event) => {
 const getLeague = async (leagueKey, email = undefined) => {
   const leagueParams = {
     TableName: 'leagues',
+    ConsistentRead: true,
     Key: {
       leagueKey: leagueKey,
     },
@@ -156,22 +158,21 @@ export const patchMembership = handler(async (event, context) => {
 
   const data = JSON.parse(event.body);
   await Promise.all(
-    data
-      .map((newPlayer) => {
-        //Given object IPlayer
-        const membershipParams = {
-          TableName: 'leaguemembership',
-          Item: {
-            leagueKey: league.leagueKey,
-            email: newPlayer.email,
-            colorCode: newPlayer.colorCode,
-            displayName: newPlayer.displayName,
-            createdAt: newPlayer.createdAt ? newPlayer.createdAt : Date.now(),
-            updatedAt: Date.now(),
-          },
-        };
-        return dynamoDb.put(membershipParams);
-      }),
+    data.map((newPlayer) => {
+      //Given object IPlayer
+      const membershipParams = {
+        TableName: 'leaguemembership',
+        Item: {
+          leagueKey: league.leagueKey,
+          email: newPlayer.email,
+          colorCode: newPlayer.colorCode,
+          displayName: newPlayer.displayName,
+          createdAt: newPlayer.createdAt ? newPlayer.createdAt : Date.now(),
+          updatedAt: Date.now(),
+        },
+      };
+      return dynamoDb.put(membershipParams);
+    }),
   );
 
   await Promise.all(
@@ -192,25 +193,87 @@ export const patchMembership = handler(async (event, context) => {
   return {};
 });
 
-export const saveGame = handler(async (event, context) => {
+const validateSeason = (league, seasonId) => {
+  if (seasonId !== null && !(league.seasons || []).some((season) => season.id === seasonId)) {
+    throw new Error('Unknown season');
+  }
+};
+
+export const updateSeasons = handler(async (event) => {
   const email = await checkAuth(event);
-
-  const leagueKey = event.pathParameters.leagueKey;
+  const { leagueKey } = event.pathParameters;
   const league = await getLeague(leagueKey, email);
-
-  const gameId = event.pathParameters.gameId;
-  const data = JSON.parse(event.body);
-
-  const gameParams = {
-    TableName: 'games',
-    Item: {
-      leagueKey: league.leagueKey,
-      gameId,
-      data,
-      updatedAt: Date.now(),
+  const { name, currentSeasonId, makeCurrent = true } = JSON.parse(event.body);
+  const seasons = league.seasons || [];
+  const count = seasons.length;
+  let current = currentSeasonId;
+  if (name !== undefined) {
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      name.trim().length > 80 ||
+      seasons.some((season) => season.name.toLowerCase() === name.trim().toLowerCase())
+    ) {
+      throw new Error('Enter a unique season name of up to 80 characters');
+    }
+    if (typeof makeCurrent !== 'boolean') throw new Error('makeCurrent must be a boolean');
+    const id = uuid();
+    seasons.push({ id, name: name.trim() });
+    current = makeCurrent ? id : undefined;
+  } else {
+    validateSeason(league, current);
+  }
+  await dynamoDb.update({
+    TableName: 'leagues',
+    Key: { leagueKey },
+    ConditionExpression: 'attribute_exists(leagueKey) AND (attribute_not_exists(seasons) OR size(seasons) = :count)',
+    UpdateExpression:
+      'SET seasons = :seasons, updatedAt = :now' + (current === undefined ? '' : ', currentSeasonId = :current'),
+    ExpressionAttributeValues: {
+      ':seasons': seasons,
+      ...(current === undefined ? {} : { ':current': current }),
+      ':now': Date.now(),
+      ':count': count,
     },
+  });
+  return {};
+});
+
+export const assignSeason = handler(async (event) => {
+  const email = await checkAuth(event);
+  const { leagueKey, gameId } = event.pathParameters;
+  const league = await getLeague(leagueKey, email);
+  const { seasonId } = JSON.parse(event.body);
+  validateSeason(league, seasonId);
+  await dynamoDb.update({
+    TableName: 'games',
+    Key: { leagueKey, gameId },
+    ConditionExpression: 'attribute_exists(gameId)',
+    UpdateExpression: 'SET seasonId = :season, updatedAt = :now',
+    ExpressionAttributeValues: { ':season': seasonId, ':now': Date.now() },
+  });
+  return {};
+});
+
+export const saveGame = handler(async (event) => {
+  const email = await checkAuth(event);
+  const { leagueKey, gameId } = event.pathParameters;
+  const league = await getLeague(leagueKey, email);
+  const { seasonId, ...data } = JSON.parse(event.body);
+  // Score updates must preserve any season assigned separately from the games list.
+  const params = {
+    TableName: 'games',
+    Key: { leagueKey, gameId },
+    UpdateExpression: 'SET #data = :data, updatedAt = :now',
+    ExpressionAttributeNames: { '#data': 'data' },
+    ExpressionAttributeValues: { ':data': data, ':now': Date.now() },
   };
-  await dynamoDb.put(gameParams);
+  if (seasonId !== undefined) {
+    validateSeason(league, seasonId);
+    params.UpdateExpression += ', seasonId = :season';
+    params.ExpressionAttributeValues[':season'] = seasonId;
+  }
+  await dynamoDb.update(params);
 });
 
 export const listGames = handler(async (event, context) => {
@@ -221,14 +284,22 @@ export const listGames = handler(async (event, context) => {
 
   const gameParams = {
     TableName: 'games',
+    ConsistentRead: true,
     KeyConditionExpression: 'leagueKey = :leagueKey',
     ExpressionAttributeValues: {
       ':leagueKey': league.leagueKey,
     },
   };
+  const cursor = event.queryStringParameters && event.queryStringParameters.after;
+  if (cursor) {
+    gameParams.ExclusiveStartKey = { leagueKey, gameId: cursor };
+  }
   const gamesResult = await dynamoDb.query(gameParams);
   return {
     games: gamesResult.Items,
+    next: gamesResult.LastEvaluatedKey && gamesResult.LastEvaluatedKey.gameId,
+    seasons: league.seasons || [],
+    currentSeasonId: league.currentSeasonId || null,
   };
 });
 
