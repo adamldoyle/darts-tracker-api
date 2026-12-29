@@ -232,7 +232,7 @@ export const updateSeasons = handler(async (event) => {
     }
     if (typeof makeCurrent !== 'boolean') throw new Error('makeCurrent must be a boolean');
     const id = uuid();
-    seasons.push({ id, name: name.trim() });
+    seasons.unshift({ id, name: name.trim() });
     current = makeCurrent ? id : undefined;
   } else {
     validateSeason(league, current);
