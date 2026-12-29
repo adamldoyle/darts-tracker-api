@@ -29,13 +29,14 @@ const getLeague = async (leagueKey, email = undefined) => {
   if (email) {
     const membershipParams = {
       TableName: 'leaguemembership',
+      ConsistentRead: true,
       Key: {
         email: email,
         leagueKey: league.leagueKey,
       },
     };
     const membershipResult = await dynamoDb.get(membershipParams);
-    if (!membershipResult || !membershipResult.Item) {
+    if (!membershipResult || !membershipResult.Item || membershipResult.Item.inactive === true) {
       throw new Error('Unknown league');
     }
   }
@@ -55,7 +56,7 @@ export const list = handler(async (event, context) => {
     },
   };
   const membershipResult = await dynamoDb.query(membershipParams);
-  const leagueKeys = membershipResult.Items.map((item) => item.leagueKey);
+  const leagueKeys = membershipResult.Items.filter((item) => !item.inactive).map((item) => item.leagueKey);
 
   if (leagueKeys.length === 0) {
     return {
@@ -87,6 +88,7 @@ export const get = handler(async (event, context) => {
 
   const membershipParams = {
     TableName: 'leaguemembership',
+    ConsistentRead: true,
     KeyConditionExpression: 'leagueKey = :leagueKey',
     ExpressionAttributeValues: {
       ':leagueKey': league.leagueKey,
@@ -148,6 +150,7 @@ export const patchMembership = handler(async (event, context) => {
 
   const membershipParams = {
     TableName: 'leaguemembership',
+    ConsistentRead: true,
     KeyConditionExpression: 'leagueKey = :leagueKey',
     ExpressionAttributeValues: {
       ':leagueKey': league.leagueKey,
@@ -155,8 +158,17 @@ export const patchMembership = handler(async (event, context) => {
   };
   const membershipResult = await dynamoDb.query(membershipParams);
   const membership = membershipResult.Items.map((item) => item.email);
+  const inactive = new Set(membershipResult.Items.filter((item) => item.inactive).map((item) => item.email));
 
   const data = JSON.parse(event.body);
+  for (const player of data) {
+    if (player.inactive !== undefined && typeof player.inactive !== 'boolean') {
+      throw new Error('inactive must be a boolean');
+    }
+    if (player.email === email && player.inactive) {
+      throw new Error('You cannot deactivate yourself');
+    }
+  }
   await Promise.all(
     data.map((newPlayer) => {
       //Given object IPlayer
@@ -165,6 +177,8 @@ export const patchMembership = handler(async (event, context) => {
         Item: {
           leagueKey: league.leagueKey,
           email: newPlayer.email,
+          // Older clients may omit the flag when editing other fields.
+          inactive: newPlayer.inactive === undefined ? inactive.has(newPlayer.email) : newPlayer.inactive,
           colorCode: newPlayer.colorCode,
           displayName: newPlayer.displayName,
           createdAt: newPlayer.createdAt ? newPlayer.createdAt : Date.now(),
